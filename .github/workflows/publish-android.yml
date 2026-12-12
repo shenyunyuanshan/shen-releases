@@ -1,0 +1,94 @@
+name: Publish signed Shen Android update
+on:
+  push:
+    branches: [main]
+    paths: ['Shen.apk']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: shen-android-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'shenyunyuanshan/shen-releases'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the production certificate and derive the update tag
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s Shen.apk
+          sdk="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort -V | tail -1)"
+          test -x "$sdk/apksigner"
+          "$sdk/apksigner" verify --verbose --print-certs --min-sdk-version 23 Shen.apk > "$RUNNER_TEMP/verified.txt"
+          grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/verified.txt"
+          grep -Fx 'Number of signers: 1' "$RUNNER_TEMP/verified.txt"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: ac73c338bf4ca67227a79de72fc4230a832e0b1dc4d559f2d7582bf70003df25' "$RUNNER_TEMP/verified.txt"
+          "$sdk/aapt2" dump badging Shen.apk > "$RUNNER_TEMP/badging"
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/badging"; then exit 1; fi
+          read -r package < "$RUNNER_TEMP/badging"
+          pattern="^package: name='app[.]shen[.]study' versionCode='([1-9][0-9]{0,9})' versionName='([0-9]+[.][0-9]+[.][0-9]+)'"
+          [[ "$package" =~ $pattern ]]
+          code="${BASH_REMATCH[1]}"
+          version="${BASH_REMATCH[2]}"
+          ((code > 29 && code <= 2147483647))
+          tag="v$version-build-$code"
+          name="Shen-$version-release.apk"
+          echo "Publishing $name as $tag"
+          cp Shen.apk "$RUNNER_TEMP/$name"
+          {
+            echo "version=$version"
+            echo "code=$code"
+            echo "tag=$tag"
+            echo "name=$name"
+            echo "digest=$(sha256sum Shen.apk | cut -d ' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Publish once and verify the public download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.apk.outputs.version }}
+          CODE: ${{ steps.apk.outputs.code }}
+          TAG: ${{ steps.apk.outputs.tag }}
+          NAME: ${{ steps.apk.outputs.name }}
+          DIGEST: ${{ steps.apk.outputs.digest }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/releases/latest"
+          previous="$(gh api "$api" --jq .tag_name)"
+          if [[ "$previous" != "$TAG" ]]; then
+            if [[ "$previous" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-build-([1-9][0-9]{0,9})$ ]]; then
+              ((CODE > BASH_REMATCH[1])) || { echo 'Build number must increase'; exit 1; }
+            else
+              [[ "$previous" == v1.7.15 ]] || { echo 'Check the existing release tag'; exit 1; }
+            fi
+            {
+              if [[ -s "notes/$VERSION.md" ]]; then cat "notes/$VERSION.md"; fi
+              printf '\n下载下方的 **%s**，打开后按系统提示确认安装。已安装同签名旧版的用户可以直接覆盖更新，建议先导出备份。\n\n' "$NAME"
+              printf '构建号 %s · SHA-256 `%s`\n' "$CODE" "$DIGEST"
+            } > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" "$RUNNER_TEMP/$NAME" --target "$GITHUB_SHA" --latest \
+              --title "Shen $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$NAME"
+          for delay in 0 3 6 12 20 30; do
+            sleep "$delay"
+            if gh api "$api" | jq -e --arg t "$TAG" --arg u "$url" --arg n "$NAME" --arg h "sha256:$DIGEST" \
+              '.tag_name == $t and .draft == false and .prerelease == false and
+               any(.assets[]; .name == $n and .state == "uploaded" and .browser_download_url == $u and .digest == $h)' &&
+              curl --fail --silent --show-error --location --max-time 50 --proto '=https' --proto-redir '=https' \
+                "$url" -o "$RUNNER_TEMP/public.apk" && cmp Shen.apk "$RUNNER_TEMP/public.apk"; then
+              echo "Verified anonymous APK download and SHA-256: $DIGEST"
+              exit 0
+            fi
+          done
+          echo 'Verify the existing release before retrying.' >&2
+          exit 1
